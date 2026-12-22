@@ -159,6 +159,49 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as temporary:
                 assert expected in explanation, explanation
             assert "Outside managed cleanup paths" in cli("explain", base / "unmanaged")
 
+        # A configured worktree root applies to the hook, the guard and the sweep.
+        default_root = butler.WORKTREES
+        worktrees = base / "volume/worktrees"
+        checkout = worktrees / "project/branch"
+        checkout.mkdir(parents=True)
+
+        def run_hook(cwd, session, *args):
+            with patch.object(sys, "stdin", io.StringIO(json.dumps({"cwd": str(cwd), "conversationId": session,
+                                                                     "tool_input": {"command": "xcodebuild -list"}}))):
+                return cli(*args)
+
+        def owner_of(output):
+            run_dir = Path(json.loads(output)["env"]["AGENT_RUN_DIR"])
+            return butler.read_local_json(run_dir.parent.parent / "owner.json")
+
+        assert run_hook(checkout, "before", "guard", "claude") == ""
+        cfg = butler.settings()
+        cfg["worktrees_root"] = str(worktrees)
+        butler.write_json(butler.CONFIG, cfg)
+        assert "deny" in run_hook(checkout, "after", "guard", "claude")
+        owner = owner_of(run_hook(checkout, "registered", "artifact-hook", "cursor"))
+        assert owner["build_cleanup"]["checkout_identity"] == butler.identity(checkout)
+        details = json.loads(cli("list", "--json"))
+        assert details["worktrees_root"] == str(worktrees) and str(worktrees) in details["report_paths"]
+        # An unmounted volume stops the sweep before any deletion, but agents can still start.
+        worktrees.parent.rename(base / "unmounted")
+        with patch.object(butler, "sweep_builds", side_effect=AssertionError("sweep continued")):
+            cli("preview", code=1)
+            cli("_sweep", code=1)
+        assert "worktree root is not available" in json.loads(cli("status"))["last_sweep"]["error"]
+        run_hook(base, "unmounted", "artifact-hook", "cursor")
+        (base / "unmounted").rename(worktrees.parent)
+        linked = base / "linked"
+        linked.symlink_to(worktrees, target_is_directory=True)
+        for invalid in ("relative/worktrees", "/", str(linked), 7):
+            cfg["worktrees_root"] = invalid
+            butler.write_json(butler.CONFIG, cfg)
+            cli("list", "--json", code=1)
+            run_hook(checkout, "invalid", "guard", "claude")  # An invalid root must not block commands.
+        del cfg["worktrees_root"]
+        butler.write_json(butler.CONFIG, cfg)
+        butler.WORKTREES = default_root
+
         assert not butler.hook_updates()
         cli("install", "--hooks")
         assert butler.settings()["build_artifacts_root"] == str(base / "artifacts")
