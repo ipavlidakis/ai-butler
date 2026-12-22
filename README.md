@@ -116,6 +116,12 @@ retention rule below. Set a private storage location with
 `install --hooks --artifact-root <path>`, or use the default under macOS
 Application Support. Use `preview` to inspect eligibility.
 
+The artifact root can be on another volume. Create `<root>/workspaces` there
+first. AI Butler does not create it, so an unmounted volume gives an error and
+not a folder on the startup disk. The background service needs macOS Full Disk
+Access to clean a removable volume. Without it, the sweep keeps everything and reports
+`Operation not permitted` for that folder.
+
 ## Xcode DerivedData
 
 Tools such as Fastlane build into Xcode's DerivedData folder unless they are

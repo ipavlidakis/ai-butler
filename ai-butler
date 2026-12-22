@@ -155,6 +155,14 @@ def identity(path):
     return [info.st_dev, info.st_ino]
 
 
+def matches(path, saved):
+    """Compare a directory with a stored identity.
+
+    macOS can give a volume a new device number at each mount, so only the file number is stable.
+    """
+    return isinstance(saved, list) and len(saved) == 2 and identity(path)[1] == saved[1]
+
+
 def write_file(path, data):
     with tempfile.NamedTemporaryFile(dir=directory(path.parent), delete=False) as stream:
         try:
@@ -294,10 +302,10 @@ def settled_threads(snapshot, checkout, grace):
 
 
 def ready(job, owner, grace):
-    if owner["job"] != job.name or owner["job_identity"] != identity(job):
+    if owner["job"] != job.name or not matches(job, owner["job_identity"]):
         return "registration does not match this directory"
     data = directory(job / "data")
-    if owner["data_identity"] != identity(data):
+    if not matches(data, owner["data_identity"]):
         return "scratch directory has been replaced"
     if len({path.stat().st_dev for path in (ROOT, job.parent, job, data)}) != 1:
         return "scratch is on another filesystem"
@@ -306,7 +314,7 @@ def ready(job, owner, grace):
     snapshot = review.load_t3(DB)
     checkout = thread_checkout(snapshot, owner["thread"], allow_missing=True)
     if (str(checkout) != owner["checkout"]
-            or checkout.exists() and identity(checkout) != owner["checkout_identity"]):
+            or checkout.exists() and not matches(checkout, owner["checkout_identity"])):
         return "T3 checkout no longer matches the registration"
     return settled_threads(snapshot, checkout, grace)
 
@@ -430,7 +438,8 @@ def build_workspaces(cfg):
     if value is None:
         return None
     root = Path(value).expanduser()
-    if (HOME not in root.parents or root.resolve() != root or root == WORKTREES
+    if (not root.is_absolute() or len(root.parts) < 3 or root == HOME or root in HOME.parents
+            or Path(os.path.realpath(root)) != root or root == WORKTREES
             or WORKTREES in root.parents or root in WORKTREES.parents):
         raise ValueError("Build artifact root must be canonical and separate from worktrees")
     managed = root / "workspaces"
@@ -467,6 +476,9 @@ def artifact_hook(options):
         managed = build_workspaces(cfg)
         if managed is None:
             raise ValueError("Artifact hooks are not configured")
+        if HOME not in managed.parents and not managed.is_dir():
+            # Never create the folder on the startup disk in place of an unmounted volume.
+            raise ValueError(f"Artifact storage is missing. Mount its volume or create {managed}")
         name = re.sub(r"[^a-zA-Z0-9._-]+", "-", checkout.name).strip(".-")[:48] or "workspace"
         workspace = ensure_directory(managed / name / hashlib.sha256(str(checkout).encode()).hexdigest()[:16])
         scope.enter_context(workspace_lock(workspace))
@@ -639,7 +651,7 @@ def check_build(workspace, path, expected, owner, grace):
     if read_local_json(workspace / "owner.json") != owner:
         return "build ownership changed"
     checkout = build_checkout(workspace, owner)
-    if checkout.exists() and identity(checkout) != owner["build_cleanup"]["checkout_identity"]:
+    if checkout.exists() and not matches(checkout, owner["build_cleanup"]["checkout_identity"]):
         return "worktree has been replaced"
     for entry in path.iterdir():
         if entry.name not in {"xcode", "swiftpm", "native"} or not review.directory(entry):
@@ -676,6 +688,11 @@ def sweep_builds(cfg, apply, sweep_id, entries):
     if managed is None or not managed.exists():
         return
     directory(managed)
+    try:
+        os.listdir(managed)  # glob() hides a macOS privacy denial.
+    except PermissionError as exc:
+        entries.append({"kind": "build", "path": str(managed), "status": "keep", "reason": str(exc)})
+        return
     for workspace in sorted(managed.glob("*/*")):
         build = workspace / "build"
         if not review.directory(workspace):
@@ -710,7 +727,7 @@ def inspect_build(cfg, apply, sweep_id, workspace, build, entry):
             guard = workspace / ".build-cleanup.lock"
             if not guard.is_file() or guard.is_symlink():
                 raise ValueError("Missing artifact workspace lock")
-        if marker["workspace_identity"] != identity(workspace):
+        if not matches(workspace, marker["workspace_identity"]):
             raise ValueError("build registration does not match its workspace")
         entry["checkout"] = owner["checkout"]
         expected = identity(build)
@@ -1056,7 +1073,7 @@ def derived_data_owner(folder, snapshot, listings, owners=None):
         owners[folder.name] = {"checkout": str(checkout), "identity": identity(folder)}
         return checkout, None
     known = owners.get(folder.name)
-    if not matched and known and known.get("identity") == identity(folder):
+    if not matched and known and matches(folder, known.get("identity")):
         checkout = Path(known["checkout"])
         if worktree_of(checkout) == checkout and not checkout.exists():
             return checkout, None
