@@ -212,7 +212,7 @@ locations:
 - `~/.gradle`
 - `~/Library/Caches/org.gradle` (shared read-only Gradle dependency cache)
 - `~/.local/share/containers` (container VMs)
-- `~/workspace/worktrees`
+- the T3 worktree root (`~/workspace/worktrees` by default)
 
 The report compares a fresh measurement with the oldest record, or with the
 first record after `--since <ISO time | 6h | 2d>`. It also shows the Data
@@ -307,6 +307,18 @@ If you need a different storage location, set `scratch_root` and/or
 `state_directory` in your local config to separate absolute paths under
 your home directory. Stop the service before changing paths. Changing a root
 does not move or delete existing files.
+
+If T3 creates its worktrees in another folder, set `worktrees_root` to its
+absolute path without symlinks. It can be on another volume:
+
+~~~json
+"worktrees_root": "/Volumes/Storage/workspace/worktrees"
+~~~
+
+The startup hook, the xcodebuild guard, and the sweep use this root in place
+of `~/workspace/worktrees`. A sweep stops and deletes nothing while the
+configured root is absent, for example when its volume is not mounted.
+Output of worktrees under an earlier root is then no longer cleaned.
 
 The configuration, plist, T3 database, and reports are local runtime data. They
 are not part of the repository. The earlier prototype uses a separate label,

@@ -51,7 +51,7 @@ DATA_VOLUME = Path("/System/Volumes/Data")
 # Large locations agents grow outside AI Butler's deletion scope. The report only measures them.
 DEFAULT_REPORT_PATHS = ("~/Library/Developer/Xcode/DerivedData", "~/Library/Developer/CoreSimulator",
                         "/System/Library/AssetsV2", "~/.simlock", "~/Library/Caches/org.swift.swiftpm",
-                        "~/.gradle", "~/Library/Caches/org.gradle", "~/.local/share/containers", "~/workspace/worktrees")
+                        "~/.gradle", "~/Library/Caches/org.gradle", "~/.local/share/containers")
 MAX_MINUTES = (2**31 - 1) // 60
 DB = HOME / ".t3/userdata/statev2.sqlite"
 WORKTREES = HOME / "workspace/worktrees"
@@ -129,6 +129,19 @@ def configure_storage(cfg):
             or review.overlaps(root, state)):
         raise ValueError("Scratch and state must be separate canonical directories under your home")
     ROOT, REPORT, AUDIT_DIR = root, state / "latest.json", state / "audit"
+    configure_worktrees(cfg)
+
+
+def configure_worktrees(cfg):
+    """Use the configured T3 worktree root. It may be on another volume."""
+    global WORKTREES
+    if "worktrees_root" not in cfg:
+        return
+    value = cfg["worktrees_root"]
+    root = Path(value).expanduser() if isinstance(value, str) else None
+    if root is None or not root.is_absolute() or len(root.parts) < 3 or Path(os.path.realpath(root)) != root:
+        raise ValueError("worktrees_root must be an absolute, canonical directory path")
+    WORKTREES = root
 
 
 def directory(path):
@@ -449,7 +462,9 @@ def artifact_hook(options):
     session = (options.session or payload.get("session_id")
                or payload.get("conversation_id") or payload.get("conversationId") or uuid.uuid4().hex)
     with ExitStack() as scope:
-        managed = build_workspaces(settings(missing_ok=False))
+        cfg = settings(missing_ok=False)
+        configure_worktrees(cfg)
+        managed = build_workspaces(cfg)
         if managed is None:
             raise ValueError("Artifact hooks are not configured")
         name = re.sub(r"[^a-zA-Z0-9._-]+", "-", checkout.name).strip(".-")[:48] or "workspace"
@@ -603,6 +618,10 @@ def guard(options):
     if isinstance(command, list):
         command = shlex.join(str(part) for part in command)
     cwd = Path(payload.get("cwd") or Path.cwd())
+    try:
+        configure_worktrees(settings())
+    except (OSError, ValueError):
+        pass  # A config error must not block every agent command. The sweep reports it.
     blocked = (isinstance(command, str) and worktree_of(Path(os.path.realpath(cwd))) is not None
                and bare_xcodebuild(command))
     if options.provider == "antigravity":
@@ -1333,7 +1352,7 @@ def inspect_checkout_build(apply, sweep_id, checkout, name, grace, entry):
 
 
 def report_paths(cfg):
-    paths = cfg.get("report_paths") or list(DEFAULT_REPORT_PATHS)
+    paths = cfg.get("report_paths") or [*DEFAULT_REPORT_PATHS, str(WORKTREES)]
     if cfg.get("build_artifacts_root"):
         paths = [cfg["build_artifacts_root"], *paths]
     return list(dict.fromkeys(str(Path(p).expanduser()) for p in paths))
@@ -1420,6 +1439,9 @@ def print_storage_report(result):
 def sweep(cfg, apply, sweep_id=None):
     if not shutil.rmtree.avoids_symlink_attacks:
         raise RuntimeError("This Python does not support symlink-safe directory removal")
+    # An unmounted volume makes every worktree look deleted, and its output look unowned.
+    if "worktrees_root" in cfg and not WORKTREES.is_dir():
+        raise ValueError(f"The configured worktree root is not available: {WORKTREES}")
     result = {"generated_at": datetime.now().astimezone().isoformat(),
               "mode": "automatic" if apply else "preview", "entries": []}
     for name in cfg["pools"]:
@@ -1631,6 +1653,7 @@ def config_details(cfg):
             "settlement_grace_minutes": cfg["settlement_grace_seconds"] // 60,
             "launch_agent": str(PLIST), "latest_sweep_file": str(REPORT),
             "audit_directory": str(AUDIT_DIR), "log_retention_days": cfg["log_retention_days"],
+            "worktrees_root": str(WORKTREES),
             "build_artifacts_root": cfg.get("build_artifacts_root"),
             "project_cleanup": cfg.get("project_cleanup", {}),
             "evidence_retention_days": cfg["evidence_retention_days"],
@@ -1838,7 +1861,7 @@ Run ai-butler COMMAND --help for options.""")
     for name, text in (("addProjectCleanup", "Clean a project's stray files after its worktree settles"),
                        ("removeProjectCleanup", "Stop cleaning a project's stray-file pattern")):
         project = commands.add_parser(name, help=text)
-        project.add_argument("project", help="Folder name under ~/workspace/worktrees")
+        project.add_argument("project", help="Folder name under the T3 worktree root")
         project.add_argument("pattern", help="Canonical directory plus filename glob")
     preview = commands.add_parser("preview", help="Show what cleanup would keep or remove")
     preview.add_argument("--summary", action="store_true", help="Show eligible totals, largest paths, and counts by keep reason")
