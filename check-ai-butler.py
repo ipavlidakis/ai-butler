@@ -165,10 +165,10 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as temporary:
         checkout = worktrees / "project/branch"
         checkout.mkdir(parents=True)
 
-        def run_hook(cwd, session, *args):
+        def run_hook(cwd, session, *args, code=0):
             with patch.object(sys, "stdin", io.StringIO(json.dumps({"cwd": str(cwd), "conversationId": session,
                                                                      "tool_input": {"command": "xcodebuild -list"}}))):
-                return cli(*args)
+                return cli(*args, code=code)
 
         def owner_of(output):
             run_dir = Path(json.loads(output)["env"]["AGENT_RUN_DIR"])
@@ -183,6 +183,36 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as temporary:
         assert owner["build_cleanup"]["checkout_identity"] == butler.identity(checkout)
         details = json.loads(cli("list", "--json"))
         assert details["worktrees_root"] == str(worktrees) and str(worktrees) in details["report_paths"]
+        # A volume can get a new device number at each mount. The file number must still match.
+        device, inode = butler.identity(checkout)
+        assert butler.matches(checkout, [device + 1, inode])
+        assert not butler.matches(checkout, [device, inode + 1])
+        assert not butler.matches(checkout, None)
+        # Build storage can be outside home, but AI Butler never creates that root.
+        with tempfile.TemporaryDirectory(dir=sys.argv[1]) as volume:
+            external = Path(volume).resolve() / "AgentArtifacts"
+            home_root = butler.settings()["build_artifacts_root"]
+            cfg["build_artifacts_root"] = str(external)
+            butler.write_json(butler.CONFIG, cfg)
+            run_hook(checkout, "external", "artifact-hook", "cursor", code=1)
+            assert not external.exists()
+            (external / "workspaces").mkdir(parents=True)
+            output = run_hook(checkout, "external", "artifact-hook", "cursor")
+            assert json.loads(output)["env"]["AGENT_ARTIFACTS_ROOT"] == str(external)
+            (external / "workspaces").chmod(0)
+            entries = []
+            butler.sweep_builds(cfg, False, None, entries)
+            assert "denied" in entries[0]["reason"], entries
+            (external / "workspaces").chmod(0o700)
+            for invalid in ("relative/artifacts", "/", str(base), str(base.parent)):
+                cfg["build_artifacts_root"] = invalid
+                try:
+                    butler.build_workspaces(cfg)
+                except ValueError:
+                    continue
+                raise AssertionError(invalid)
+            cfg["build_artifacts_root"] = home_root
+            butler.write_json(butler.CONFIG, cfg)
         # An unmounted volume stops the sweep before any deletion, but agents can still start.
         worktrees.parent.rename(base / "unmounted")
         with patch.object(butler, "sweep_builds", side_effect=AssertionError("sweep continued")):
