@@ -137,12 +137,18 @@ not a folder on the startup disk. The background service needs macOS Full Disk
 Access to clean a removable volume. Without it, the sweep keeps everything and reports
 `Operation not permitted` for that folder.
 
-The binary that needs this access is `/usr/bin/python3`, which the service
-starts. The grant can still fail for some sweeps. `/usr/bin/python3`,
-`/usr/bin/git` and the other Xcode command shims are hard links to one file,
-and macOS sometimes identifies the service by one of the other names, which has
-no grant. The affected sweep keeps the folders it can't read, reports the
-reason, and runs its other steps. A later sweep can succeed.
+The service starts with the Python in Apple's Command Line Tools. macOS lists
+its access as `com.apple.python3`. The binary is
+`/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/Current/Resources/Python.app/Contents/MacOS/Python`.
+If the Command Line Tools are not installed, the service uses
+`/usr/bin/python3`. That file is a hard link shared with `/usr/bin/git` and the
+other Xcode command shims, and macOS sometimes identifies the service by one of
+those names, which has no access. After you install or remove the Command Line
+Tools, or upgrade from 0.7.0 or earlier, run `ai-butler install` to update the
+service.
+
+A sweep that is denied access keeps the folders it can't read, reports the
+reason, and runs its other steps.
 
 ## Xcode DerivedData
 

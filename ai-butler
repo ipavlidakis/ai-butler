@@ -43,6 +43,10 @@ LABEL = "com.local.ai-butler"
 PLIST = HOME / "Library/LaunchAgents" / (LABEL + ".plist")
 SCRIPT = Path(__file__).resolve()
 SERVICE_COMMAND = ["/usr/bin/python3", str(SCRIPT)]  # The Homebrew formula uses its stable opt path.
+# macOS grants file access per binary. /usr/bin/python3 is a hard link shared with git and the other
+# Xcode shims, so macOS sometimes identifies the service as one of those, which has no access.
+SERVICE_PYTHON = Path("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/Current"
+                      "/Resources/Python.app/Contents/MacOS/Python")
 DEFAULT_INTERVAL = 60
 DEFAULT_GRACE = 5
 DEFAULT_RETENTION = 7
@@ -1744,9 +1748,15 @@ def loaded():
     raise RuntimeError(result.stderr.strip() or "Could not read LaunchAgent status")
 
 
-def definition(minutes):
+def service_commands():
+    """Commands an installed service can have. The first one is used for a new definition."""
+    direct = [str(SERVICE_PYTHON), SERVICE_COMMAND[-1]]
+    return [direct, SERVICE_COMMAND] if SERVICE_PYTHON.is_file() else [SERVICE_COMMAND, direct]
+
+
+def definition(minutes, command=None):
     return {"Label": LABEL,
-            "ProgramArguments": [*SERVICE_COMMAND, "_sweep"],
+            "ProgramArguments": [*(command or service_commands()[0]), "_sweep"],
             "StartInterval": minutes * 60, "RunAtLoad": True}
 
 
@@ -1759,7 +1769,7 @@ def installed_definition():
         old = plistlib.loads(PLIST.read_bytes())
         interval = old["StartInterval"]
         if (type(interval) is not int or interval % 60 or not 60 <= interval <= MAX_MINUTES * 60
-                or old != definition(interval // 60)):
+                or old not in [definition(interval // 60, command) for command in service_commands()]):
             raise ValueError("definition does not match this checkout")
     except (ValueError, KeyError, TypeError) as error:
         raise ValueError(f"Refusing to replace or remove {PLIST}: {error}") from error
