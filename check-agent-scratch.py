@@ -193,10 +193,6 @@ with tempfile.TemporaryDirectory(dir=args.fixture_parent) as temp:
     conn.commit()
     builds(True, "keep", "another T3 checkout")
     (protect / "DerivedData").unlink()
-    embedded_evidence = artifact.parent / "keep.xcresult"
-    embedded_evidence.mkdir()
-    builds(True, "keep", "test result")
-    embedded_evidence.rmdir()
     (artifact.parent / "open-fixture").touch()
     with (artifact.parent / "open-fixture").open():
         builds(True, "keep", "open files")
@@ -241,6 +237,104 @@ with tempfile.TemporaryDirectory(dir=args.fixture_parent) as temp:
     with redirect_stdout(StringIO()):
         scratch.artifact_hook(argparse.Namespace(provider="other", cwd=str(checkout), session="fixture"))
     assert (build / "swiftpm").is_dir() and (checkout / ".build").is_dir()
+
+    # Results and packages inside a settled build move to a run folder, then the rest is deleted.
+    bundle = build / "xcode/app/Logs/Test/Run.xcresult"
+    (bundle / "Data").mkdir(parents=True)
+    (bundle / "Data/blob").write_text("proof")
+    (bundle.parent / "Latest.xcresult").symlink_to("Run.xcresult")
+    archive = build / "xcode/app/App.xcarchive"
+    (archive / "Products").mkdir(parents=True)
+    (archive / "Products/Inner.ipa").write_text("inner")  # Moves with its archive, not on its own.
+    (build / "native").mkdir()
+    for name in ("a.dmg", "b.pkg", "c.apk", "d.aab", "E.IPA"):
+        (build / "native" / name).write_text(name)
+    cache = build / "xcode/app/cache.o"
+    cache.write_bytes(b"\0" * 4096)
+    old_day = time.time() - 30 * 86400
+    os.utime(bundle / "Data/blob", (old_day, old_day))
+    expected_items = sorted(["xcode/app/Logs/Test/Run.xcresult", "xcode/app/App.xcarchive"]
+                            + ["native/" + name for name in ("a.dmg", "b.pkg", "c.apk", "d.aab", "E.IPA")])
+
+    def contents(root):
+        return {str(path.relative_to(root)): path.is_file() and path.read_bytes() for path in root.rglob("*")}
+
+    def retained_runs():
+        return sorted((workspace / "runs").glob("retained-*"))
+
+    def build_events():
+        return [event for path in sorted(scratch.AUDIT_DIR.glob("*.jsonl"))
+                for event in map(json.loads, path.read_text().splitlines()) if event.get("kind") == "build"]
+
+    def retain_build():
+        before = contents(build)
+
+        def kept(reason):
+            assert "retained_items" not in builds(True, "keep", reason)
+            assert contents(build) == before and not retained_runs(), reason
+            assert not list(workspace.glob(".retired-build-*"))
+        assert sorted(builds(False, "eligible")["retained_items"]) == expected_items
+        assert contents(build) == before and not retained_runs()
+        real_rename, moves = os.rename, []
+
+        def second_move_fails(source, target):
+            if "retained-" in str(target):
+                moves.append(target)
+                if len(moves) == 2:
+                    raise OSError("test move failed")
+            return real_rename(source, target)
+        with patch.object(os, "rename", second_move_fails):
+            kept("test move failed")
+        assert len(moves) == 2
+        assert build_events()[-1]["event"] == "delete_cancelled"
+        assert "retained_path" not in build_events()[-1]
+        real_audit = scratch.audit
+
+        def fail_or_resume(failing):
+            def audited(event, sweep_id, **fields):
+                if event == failing:
+                    raise OSError("test audit write failed")
+                real_audit(event, sweep_id, **fields)
+                if event == "retained":
+                    register_thread("child", None)
+            return audited
+        for failing in ("retain_intent", "retained"):
+            with patch.object(scratch, "audit", fail_or_resume(failing)):
+                kept("test audit write failed")
+        with patch.object(scratch, "audit", fail_or_resume(None)):
+            kept("not settled")  # The thread resumed after the move.
+        register_thread("child", settled_at)
+        stray_link = bundle / "log"
+        stray_link.symlink_to(cache)
+        builds(True, "keep", "links to other build output")
+        stray_link.unlink()
+        assert contents(build) == before and not retained_runs()
+
+        seen = len(build_events())
+        row = builds(True, "deleted")
+        run, = retained_runs()
+        assert not build.exists() and not list(workspace.glob(".retired-build-*"))
+        assert row["retained_path"] == str(run) and sorted(row["retained_items"]) == expected_items
+        moved = contents(run / "build")
+        assert all(moved[name] == value for name, value in before.items()
+                   if any(name == item or name.startswith(item + "/") for item in expected_items))
+        assert "xcode/app/cache.o" not in moved
+        events = build_events()[seen:]
+        assert [event["event"] for event in events] == ["delete_intent", "retain_intent", "retained", "deleted"]
+        assert all(event["retained_path"] == str(run) and sorted(event["retained_items"]) == expected_items
+                   for event in events[1:])
+        # The retention period starts at the move, even though the files are older.
+        rows = {r["path"]: r for r in scratch.sweep(cfg, True, sweep_id="retained-fixture")["entries"]}
+        assert "changed within the last 7 days" in rows[str(run)]["reason"], rows[str(run)]
+        for path in (*run.rglob("*"), run):
+            os.utime(path, (old_day, old_day), follow_symlinks=False)
+        rows = {r["path"]: r for r in scratch.sweep(cfg, True, sweep_id="retained-fixture")["entries"]}
+        assert rows[str(run)]["status"] == "deleted" and not run.exists(), rows[str(run)]
+    if args.live_lsof:
+        retain_build()
+    else:
+        with patch.object(subprocess, "run", fixture_process_check):
+            retain_build()
 
     # Project cleanup: stray tool output outside the workspace, attributed by the worktree it names.
     stray = base / "stray"
@@ -535,6 +629,7 @@ with tempfile.TemporaryDirectory(dir=args.fixture_parent) as temp:
     os.chdir(base.parent)
 print("PASS: opted-in allocation, settlement, shared checkout, queued run, detached and bound sessions, lock, open file, T3 unavailable, preview, and scoped removal")
 print("PASS: hook-allocated build cache, shared owners, evidence, aliases, audit and resumed threads")
+print("PASS: results and packages leave a settled build before deletion: failed move, audit failure, resumed thread, links, retention")
 print("PASS: project stray files: unsafe patterns, owner attribution, orphans, settlement, grace, open file, audit")
 print("PASS: evidence retention: age, settlement, open file, disabled, preview, audit; storage report history")
 print("PASS: Xcode DerivedData: info.plist and hash attribution, outside and mismatched folders, orphans, settlement, open file, audit")
