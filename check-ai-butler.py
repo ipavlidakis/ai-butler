@@ -154,6 +154,14 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as temporary:
         butler.write_json(cursor, {"version": 1, "hooks": {"sessionStart": [{"command": "keep"}]}})
         receipt = cli("install", "--hooks", "--artifact-root", base / "artifacts")
         assert str(cursor) in receipt and "(written)" in receipt
+        # The service starts with another Python than the hooks, and status still accepts the hooks.
+        assert live["ProgramArguments"][0] == str(butler.SERVICE_PYTHON)
+        hooks = json.loads(cli("status"))["routing"]["hooks"]
+        assert str(cursor) in hooks and set(hooks.values()) == {"configured"}, hooks
+        hook_file = cursor.read_bytes()
+        cursor.write_text('{"version": 1, "hooks": {}}')
+        assert json.loads(cli("status"))["routing"]["hooks"][str(cursor)] == "needs install --hooks"
+        cursor.write_bytes(hook_file)
         assert "Artifact root: " + str(base / "artifacts") in receipt
         with patch.object(sys, "stdin", io.StringIO(json.dumps({"cwd": str(base), "conversationId": "fixture"}))):
             env = json.loads(cli("artifact-hook", "cursor"))["env"]
