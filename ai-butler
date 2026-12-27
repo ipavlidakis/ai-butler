@@ -955,11 +955,18 @@ def sweep_evidence(cfg, apply, sweep_id, entries):
     if not days or managed is None or not managed.exists():
         return
     grace = cfg["settlement_grace_seconds"]
-    for workspace in sorted(directory(managed).glob("*/*")):
+    directory(managed)
+    os.listdir(managed)  # glob() hides a macOS privacy denial.
+    for workspace in sorted(managed.glob("*/*")):
         runs = workspace / "runs"
-        if not review.directory(workspace) or not review.directory(runs):
+        try:
+            if not review.directory(workspace) or not review.directory(runs):
+                continue
+            found = sorted(runs.iterdir())
+        except OSError as exc:
+            entries.append({"kind": "evidence", "path": str(runs), "status": "keep", "reason": str(exc)})
             continue
-        for run in sorted(runs.iterdir()):
+        for run in found:
             entry = {"kind": "evidence", "path": str(run), "status": "keep"}
             entries.append(entry)
             try:
@@ -1108,6 +1115,7 @@ def sweep_derived_data(cfg, apply, sweep_id, entries):
             if review.overlaps(root, protected):
                 raise ValueError(f"Xcode DerivedData overlaps managed or T3 storage: {protected}")
         snapshot = review.load_t3(DB)
+        folders = sorted(root.iterdir())
     except (OSError, ValueError, KeyError, TypeError, RuntimeError,
             review.sqlite3.Error, subprocess.SubprocessError) as exc:
         entries.append({"kind": "derived-data", "path": str(root), "status": "keep", "reason": str(exc)})
@@ -1120,7 +1128,7 @@ def sweep_derived_data(cfg, apply, sweep_id, entries):
         stored = {}
     owners = {name: value for name, value in stored.items()
               if isinstance(value, dict) and (root / name).is_dir()}
-    for folder in sorted(root.iterdir()):
+    for folder in folders:
         if folder.name.startswith(RETIRED_DERIVED):
             entries.append({"kind": "derived-data", "path": str(folder), "status": "staged",
                             "reason": "interrupted cleanup; preserved for manual review"})
@@ -1380,17 +1388,27 @@ def measure_sizes(cfg):
     # statvfs reports the whole APFS container. df reports the volume's own use.
     df = subprocess.run(["/bin/df", "-k", str(volume)], capture_output=True, text=True, timeout=30, check=True)
     volume_used = int(df.stdout.splitlines()[1].split()[2])
-    sizes = {}
+    sizes, timed_out = {}, []
     for path in report_paths(cfg):
         if not os.path.lexists(path):
             sizes[path] = None
             continue
-        result = subprocess.run(["/usr/bin/du", "-sk", path], capture_output=True, text=True, timeout=300)
+        try:
+            if os.path.isdir(path):
+                os.listdir(path)  # du prints a size near zero for a folder that macOS denies.
+            result = subprocess.run(["/usr/bin/du", "-sk", path], capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            sizes[path] = None
+            timed_out.append(path)
+            continue
+        except PermissionError:
+            sizes[path] = None
+            continue
         # du reports unreadable entries on stderr but still prints a usable total.
         sizes[path] = int(result.stdout.split()[0]) if result.stdout.strip() else None
     return {"at": datetime.now(timezone.utc).isoformat(),
             "data_volume_used_kib": volume_used,
-            "paths": sizes}
+            "paths": sizes, "timed_out": timed_out}
 
 
 def sizes_file():
@@ -1402,7 +1420,10 @@ def record_sizes(cfg):
     cutoff = datetime.now(timezone.utc) - timedelta(days=cfg["log_retention_days"])
     kept = [line for line in (path.read_text().splitlines() if path.exists() else [])
             if datetime.fromisoformat(json.loads(line)["at"]) >= cutoff]
-    write_file(path, ("\n".join([*kept, json.dumps(measure_sizes(cfg))]) + "\n").encode())
+    measured = measure_sizes(cfg)
+    write_file(path, ("\n".join([*kept, json.dumps(measured)]) + "\n").encode())
+    if measured["timed_out"]:
+        raise ValueError("size measurement timed out: " + ", ".join(measured["timed_out"]))
 
 
 def parse_since(value):
@@ -1453,23 +1474,20 @@ def print_storage_report(result):
               f"{'' if change is None else f'{change / 1048576:+.2f} GiB':>12}  {row['path']}")
 
 
-def sweep(cfg, apply, sweep_id=None):
-    if not shutil.rmtree.avoids_symlink_attacks:
-        raise RuntimeError("This Python does not support symlink-safe directory removal")
-    # An unmounted volume makes every worktree look deleted, and its output look unowned.
-    if "worktrees_root" in cfg and not WORKTREES.is_dir():
-        raise ValueError(f"The configured worktree root is not available: {WORKTREES}")
-    result = {"generated_at": datetime.now().astimezone().isoformat(),
-              "mode": "automatic" if apply else "preview", "entries": []}
+def sweep_scratch(cfg, apply, sweep_id, entries):
     for name in cfg["pools"]:
-        pool = directory(directory(ROOT) / name) if (ROOT / name).exists() else None
-        if pool is None:
+        if not (ROOT / name).exists():
             continue
-        for job in sorted(pool.iterdir()):
+        try:
+            jobs = sorted(directory(directory(ROOT) / name).iterdir())
+        except (OSError, ValueError) as exc:
+            entries.append({"path": str(ROOT / name), "status": "keep", "reason": str(exc)})
+            continue
+        for job in jobs:
             if not JOB_NAME.fullmatch(job.name):
                 continue
             entry = {"path": str(job / "data"), "status": "keep"}
-            result["entries"].append(entry)
+            entries.append(entry)
             try:
                 with lock(job):
                     if {item.name for item in job.iterdir()} != {"lock", "owner.json", "data"}:
@@ -1517,11 +1535,29 @@ def sweep(cfg, apply, sweep_id=None):
             except (OSError, ValueError, KeyError, TypeError, RuntimeError,
                     review.sqlite3.Error, subprocess.SubprocessError) as exc:
                 entry["reason"] = str(exc)
-    sweep_builds(cfg, apply, sweep_id, result["entries"])
-    sweep_project_files(cfg, apply, sweep_id, result["entries"])
-    sweep_evidence(cfg, apply, sweep_id, result["entries"])
-    sweep_derived_data(cfg, apply, sweep_id, result["entries"])
-    sweep_checkout_builds(cfg, apply, sweep_id, result["entries"])
+
+
+def sweep(cfg, apply, sweep_id=None):
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise RuntimeError("This Python does not support symlink-safe directory removal")
+    # An unmounted volume makes every worktree look deleted, and its output look unowned.
+    if "worktrees_root" in cfg and not WORKTREES.is_dir():
+        raise ValueError(f"The configured worktree root is not available: {WORKTREES}")
+    result = {"generated_at": datetime.now().astimezone().isoformat(),
+              "mode": "automatic" if apply else "preview", "entries": []}
+    storage = cfg.get("build_artifacts_root")
+    for step, kind, root in ((sweep_scratch, None, ROOT), (sweep_builds, "build", storage),
+                             (sweep_project_files, "project-file", CONFIG),
+                             (sweep_evidence, "evidence", storage),
+                             (sweep_derived_data, "derived-data", XCODE_DEFAULT_DERIVED_DATA),
+                             (sweep_checkout_builds, "checkout-build", WORKTREES)):
+        try:
+            step(cfg, apply, sweep_id, result["entries"])
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError,
+                review.sqlite3.Error, subprocess.SubprocessError) as exc:
+            # Later steps still run, and the report keeps what this one already recorded.
+            entry = {"path": str(root), "status": "keep", "reason": f"cleanup step stopped: {exc}"}
+            result["entries"].append(dict(entry, kind=kind) if kind else entry)
     return result
 
 

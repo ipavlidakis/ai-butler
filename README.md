@@ -122,6 +122,13 @@ not a folder on the startup disk. The background service needs macOS Full Disk
 Access to clean a removable volume. Without it, the sweep keeps everything and reports
 `Operation not permitted` for that folder.
 
+The binary that needs this access is `/usr/bin/python3`, which the service
+starts. The grant can still fail for some sweeps. `/usr/bin/python3`,
+`/usr/bin/git` and the other Xcode command shims are hard links to one file,
+and macOS sometimes identifies the service by one of the other names, which has
+no grant. The affected sweep keeps the folders it can't read, reports the
+reason, and runs its other steps. A later sweep can succeed.
+
 ## Xcode DerivedData
 
 Tools such as Fastlane build into Xcode's DerivedData folder unless they are
