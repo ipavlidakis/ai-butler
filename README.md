@@ -95,6 +95,21 @@ or mark paths by hand. When the last T3 thread for the worktree settles and the
 grace period passes, the next sweep checks for active work and open files
 before retiring the build cache. A completed command alone is not enough.
 
+Test results and packages do not keep a build cache on disk. Before deleting
+it, AI Butler moves every `.xcresult`, `.xcarchive`, `.ipa`, `.dmg`, `.pkg`,
+`.apk` and `.aab` in it to a new `runs/retained-<id>/build/` folder in the same
+artifact workspace, under the same relative path. Bundles move whole. The
+folder's `owner.json` and the `retain_intent` and `retained` audit events
+record what moved and from where. AI Butler then repeats the settlement,
+ownership, mount and open-file checks. If a move or a check fails, it puts the
+files back and keeps the build cache. It also keeps the cache when a result or
+package links to build output that would be deleted.
+
+**The moved files are deleted later.** They follow
+[run evidence retention](#run-evidence-retention), and the period starts at the
+move, not at the date of the files. Copy a package or result you want to keep
+for longer, or set the retention to `0`.
+
 For example:
 
 - **Make and RepoCLI:** If the wrapper already uses the assigned agent paths
@@ -196,7 +211,8 @@ audit event before stopping them, and removes the folder once they exit.
 ## Run evidence retention
 
 Each agent session keeps its logs, results and screenshots in its own
-`runs/<session>` folder in the artifact workspace. The sweep deletes a run
+`runs/<session>` folder in the artifact workspace. Results and packages moved
+out of a deleted build cache are in `runs/retained-<id>`. The sweep deletes a run
 folder when all of these are true:
 
 - Nothing in it changed in the last 7 days. Change the period with
@@ -352,7 +368,9 @@ responsible for source worktree removal.
 Build cleanup keeps its audit trail outside the build directory. It renames
 the old cache out of the way before the final check so a new build can use
 the original path. If a check fails and the original path has been recreated,
-the old cache is kept and reported as staged for manual review.
+the old cache is kept and reported as staged for manual review. Test results
+and packages leave the renamed cache by rename, never by copy and delete, and
+only while the workspace lock is held.
 
 ## Checks
 

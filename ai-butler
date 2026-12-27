@@ -66,6 +66,8 @@ RETIRED_DERIVED = ".ai-butler-retired-"
 DERIVED_OWNERS = "derived-data-owners.json"
 # Build output that tools write inside a checkout when no output path is given.
 CHECKOUT_BUILD_NAMES = (".build", "DerivedData")
+# Results and packages that outlive the build cache they were written into. Some are directories.
+DELIVERABLES = (".xcresult", ".xcarchive", ".ipa", ".dmg", ".pkg", ".apk", ".aab")
 # T3 runs Antigravity with a private GEMINI_HOME per provider instance.
 T3_ANTIGRAVITY_PROFILES = HOME / ".t3/userdata/providers/antigravity"
 HOOK_NAMES = {"artifacts": "ai-butler-artifacts", "guard": "ai-butler-xcodebuild-guard"}
@@ -319,14 +321,12 @@ def ready(job, owner, grace):
     return settled_threads(snapshot, checkout, grace)
 
 
-def open_or_mounted(data, preserve_evidence=False):
+def open_or_mounted(data):
     def fail(exc):
         raise exc
     device = data.stat().st_dev
     for base, dirs, files in os.walk(data, followlinks=False, onerror=fail):
         for name in dirs + files:
-            if preserve_evidence and name.endswith((".xcresult", ".xcarchive", ".ipa")):
-                return "build directory contains a test result, archive, or export"
             if (Path(base) / name).lstat().st_dev != device:
                 return "scratch contains another filesystem"
     return open_under(data, OPEN_FILES)
@@ -683,6 +683,73 @@ def restore_build(parked, build):
     raise OSError(code, os.strerror(code), str(parked), str(build))
 
 
+def find_deliverables(folder, build):
+    """Relative paths of results and packages in `folder`, which is `build` or its parked copy.
+
+    Raises when a link in or named like one leads to build output that would not be retained with it.
+    """
+    def fail(exc):
+        raise exc
+    found, links = [], []
+    for base, dirs, files in os.walk(folder, followlinks=False, onerror=fail):
+        for name in dirs + files:
+            path = Path(base) / name
+            relative = path.relative_to(folder)
+            inside = bool(found) and any(within(relative, item) for item in found)
+            named = name.lower().endswith(DELIVERABLES)
+            if path.is_symlink():
+                if inside or named:
+                    links.append(path)
+            elif named and not inside:
+                found.append(relative)
+    for link in links:
+        target = Path(os.path.realpath(link))
+        for root in (folder, build):  # An absolute link still names the original path after parking.
+            if within(target, root):
+                relative = target.relative_to(root)
+                if (os.path.lexists(folder / relative)
+                        and not any(within(relative, item) for item in found)):
+                    raise ValueError(f"a test result or package links to other build output: {link}")
+    return sorted(found)
+
+
+def move_deliverables(parked, workspace, owner, items, moved, evidence, sweep_id):
+    """Move `items` out of a parked build into a new run folder, which run evidence retention expires.
+
+    `moved` lists each completed move, so the caller can undo them after any failure.
+    """
+    retained = Path(evidence["retained_path"])
+    directory(workspace / "runs")
+    retained.mkdir(mode=0o700)
+    # The new record also starts the retention period: the moved files keep their older dates.
+    write_json(retained / "owner.json", {
+        "checkout": owner["checkout"], "provider": "ai-butler", "session_id": retained.name,
+        "created_at": datetime.now(timezone.utc).isoformat(), "retention": "run-evidence",
+        "moved_from": evidence["path"], "items": evidence["retained_items"]})
+    audit("retain_intent", sweep_id, **evidence)
+    for item in items:
+        target = retained / "build" / item
+        ensure_directory(target.parent)
+        os.rename(parked / item, target)  # Never copies: another filesystem is an error.
+        moved.append(item)
+    audit("retained", sweep_id, **evidence)
+
+
+def undo_moves(parked, retained, moved):
+    """Return moved items to the parked build. Returns the ones that remain in `retained`."""
+    remaining = []
+    for item in moved:
+        try:
+            if os.path.lexists(parked / item):
+                raise FileExistsError(str(parked / item))
+            os.rename(retained / "build" / item, parked / item)
+        except OSError:
+            remaining.append(item)
+    if not remaining and retained.exists():
+        shutil.rmtree(retained, ignore_errors=True)  # Only our owner record and empty folders are left.
+    return remaining
+
+
 def sweep_builds(cfg, apply, sweep_id, entries):
     managed = build_workspaces(cfg)
     if managed is None or not managed.exists():
@@ -734,15 +801,20 @@ def inspect_build(cfg, apply, sweep_id, workspace, build, entry):
         grace = cfg["settlement_grace_seconds"]
         reason = check_build(workspace, build, expected, owner, grace)
         if not reason:
-            reason = open_or_mounted(build, preserve_evidence=True)
+            reason = open_or_mounted(build)
             if reason == OPEN_FILES:
                 reason = (stop_orphans(build, (build, Path(owner["checkout"])), apply, sweep_id,
                                        {"kind": "build", "path": str(build), "checkout": owner["checkout"]})
-                          or open_or_mounted(build, preserve_evidence=True))
+                          or open_or_mounted(build))
         if reason:
             entry["reason"] = reason
             return
-        entry["allocated_kib"] = review.size_kib(build)
+        # Only the space that deletion frees counts; retained items stay on disk.
+        items = find_deliverables(build, build)
+        kept_kib = sum(review.size_kib(build / item) for item in items)
+        entry["allocated_kib"] = max(0, review.size_kib(build) - kept_kib)
+        if items:
+            entry["retained_items"] = [str(item) for item in items]
         if not apply:
             entry["status"] = "eligible"
             return
@@ -768,20 +840,44 @@ def inspect_build(cfg, apply, sweep_id, workspace, build, entry):
         build.rename(parked)
         entry["staged_path"] = str(parked)
         entry["status"] = "staged"
+        retained, moved = None, []
+
+        def recheck():
+            return (open_or_mounted(parked)
+                    or check_build(workspace, parked, expected, owner, grace)
+                    or ("build was recreated" if build.exists() or build.is_symlink() else None))
         try:
-            reason = (open_or_mounted(parked, preserve_evidence=True)
-                      or check_build(workspace, parked, expected, owner, grace)
-                      or ("build was recreated" if build.exists() or build.is_symlink() else None))
+            reason = recheck()
+            items = [] if reason else find_deliverables(parked, build)
+            if items:
+                retained = workspace / "runs" / ("retained-" + uuid.uuid4().hex)
+                evidence.update(retained_path=str(retained), retained_items=[str(item) for item in items])
+                move_deliverables(parked, workspace, owner, items, moved, evidence, sweep_id)
+                reason = recheck()
+                if not reason and find_deliverables(parked, build):
+                    reason = "a test result or package appeared during cleanup"
         except (OSError, ValueError, KeyError, TypeError, RuntimeError,
                 review.sqlite3.Error, subprocess.SubprocessError) as exc:
             reason = str(exc)
         if reason:
             entry["reason"] = reason
+            entry.pop("retained_items", None)
+            if retained:
+                remaining = [str(item) for item in undo_moves(parked, retained, moved)]
+                if remaining:
+                    entry.update(retained_path=str(retained), retained_items=remaining)
+                    evidence["retained_items"] = remaining
+                else:
+                    del evidence["retained_path"], evidence["retained_items"]
             if restore_build(parked, build):
                 entry["status"] = "keep"
                 entry.pop("staged_path")
             audit("delete_cancelled", sweep_id, **dict(evidence, reason=reason))
             return
+        if retained:
+            entry.update(retained_path=str(retained), retained_items=evidence["retained_items"])
+        else:
+            entry.pop("retained_items", None)
         scope.close()
         try:
             shutil.rmtree(parked)
@@ -1814,6 +1910,9 @@ def explain(cfg, target, entries):
         print("Current decision:", entry["status"], "—", reason or "all eligibility checks passed")
         if entry["status"] == "eligible":
             print("Next sweep: eligible if the checks still pass.")
+            if entry.get("retained_items"):
+                print(f"First moves {len(entry['retained_items'])} test result(s) or package(s) to the "
+                      "workspace's runs folder, under run evidence retention.")
         elif "not settled" in reason or "grace period" in reason:
             print(f"Wait for work to finish and all related threads to settle, then allow the "
                   f"{cfg['settlement_grace_seconds'] // 60}-minute grace period.")
