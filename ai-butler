@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import uuid
 
 
@@ -51,6 +52,7 @@ DEFAULT_INTERVAL = 60
 DEFAULT_GRACE = 5
 DEFAULT_RETENTION = 7
 DEFAULT_EVIDENCE_RETENTION = 7
+SIZE_INTERVAL = 6 * 60 * 60
 DATA_VOLUME = Path("/System/Volumes/Data")
 # Large locations agents grow outside AI Butler's deletion scope. The report only measures them.
 DEFAULT_REPORT_PATHS = ("~/Library/Developer/Xcode/DerivedData", "~/Library/Developer/CoreSimulator",
@@ -327,14 +329,26 @@ def ready(job, owner, grace):
     return settled_threads(snapshot, checkout, grace)
 
 
+def mounted_under(path):
+    """Whether a filesystem is mounted below `path`.
+
+    Reads the mount table: checking each file took minutes on a build cache with a million files.
+    """
+    def plain(text):
+        return unicodedata.normalize("NFC", text).casefold()
+
+    table = subprocess.run(["/sbin/mount"], capture_output=True, timeout=30, check=True)
+    if not table.stdout.strip():
+        raise RuntimeError("could not read the mount table")
+    lines = plain(os.fsdecode(table.stdout)).splitlines()
+    target = plain(os.path.realpath(path))
+    # macOS can name a path on the startup disk through its data volume.
+    return any(f" on {prefix}{target}/" in line for line in lines for prefix in ("", "/system/volumes/data"))
+
+
 def open_or_mounted(data):
-    def fail(exc):
-        raise exc
-    device = data.stat().st_dev
-    for base, dirs, files in os.walk(data, followlinks=False, onerror=fail):
-        for name in dirs + files:
-            if (Path(base) / name).lstat().st_dev != device:
-                return "scratch contains another filesystem"
+    if mounted_under(data):
+        return "scratch contains another filesystem"
     return open_under(data, OPEN_FILES)
 
 
@@ -1083,13 +1097,12 @@ def configure_project(cfg, project, value, add):
     write_json(CONFIG, cfg)
 
 
-def newest_change(path):
-    """Return the latest modification time of any entry in `path`, without following links."""
-    newest = path.lstat().st_mtime
-    for base, dirs, files in os.walk(path, followlinks=False):
-        for name in dirs + files:
-            newest = max(newest, (Path(base) / name).lstat().st_mtime)
-    return newest
+def changed_since(path, moment):
+    """Whether any entry in `path` was modified after `moment`, without following links."""
+    if path.lstat().st_mtime > moment:
+        return True
+    return any(os.lstat(os.path.join(base, name)).st_mtime > moment
+               for base, dirs, files in os.walk(path, followlinks=False) for name in dirs + files)
 
 
 def evidence_owner_state(checkout, grace):
@@ -1110,7 +1123,7 @@ def check_evidence(workspace, run, days, grace):
     owner = read_local_json(run / "owner.json")
     if owner["checkout"] != read_local_json(workspace / "owner.json")["checkout"]:
         return "run ownership does not match its workspace"
-    if newest_change(run) > time.time() - days * 86400:
+    if changed_since(run, time.time() - days * 86400):
         return f"evidence changed within the last {days} days"
     return evidence_owner_state(Path(owner["checkout"]), grace)
 
@@ -1203,19 +1216,22 @@ def candidate_workspaces(checkout, name, listings):
                                      "--others", "--exclude-standard"],
                                     capture_output=True, timeout=120, check=True)
             entries += [os.fsdecode(f) for f in listed.stdout.split(b"\0") if f]
-        listings[checkout] = entries
-    found = set()
-    for entry in listings[checkout]:
-        relative = Path(entry)
-        if entry.endswith("/") and relative.name in (name + ".xcodeproj", name + ".xcworkspace"):
-            found.add(checkout / relative)
-            continue
-        parent = checkout / relative.parent
-        if ((relative.name == "Package.swift" and parent.name == name)
-                or (relative.name == "project.pbxproj" and parent.name == name + ".xcodeproj")
-                or (relative.name == "contents.xcworkspacedata" and parent.name == name + ".xcworkspace")):
-            found.add(parent)
-    return found
+        # Index by name once per worktree: a sweep looks up hundreds of folders in each listing.
+        index = listings[checkout] = {}
+        for entry in entries:
+            path = checkout / entry
+            if not entry.endswith("/"):
+                kind = {"Package.swift": "", "project.pbxproj": ".xcodeproj",
+                        "contents.xcworkspacedata": ".xcworkspace"}.get(path.name)
+                path = path.parent
+                if kind is None or kind and path.suffix != kind:
+                    continue
+            else:
+                kind = path.suffix
+                if kind not in (".xcodeproj", ".xcworkspace"):
+                    continue
+            index.setdefault(path.name[:-len(kind)] if kind else path.name, set()).add(path)
+    return listings[checkout].get(name, set())
 
 
 def derived_data_owner(folder, snapshot, listings, owners=None):
@@ -1562,7 +1578,7 @@ def measure_sizes(cfg):
         try:
             if os.path.isdir(path):
                 os.listdir(path)  # du prints a size near zero for a folder that macOS denies.
-            result = subprocess.run(["/usr/bin/du", "-sk", path], capture_output=True, text=True, timeout=300)
+            result = subprocess.run(["/usr/bin/du", "-sk", path], capture_output=True, text=True, timeout=900)
         except subprocess.TimeoutExpired:
             sizes[path] = None
             timed_out.append(path)
@@ -1579,6 +1595,15 @@ def measure_sizes(cfg):
 
 def sizes_file():
     return REPORT.parent / "sizes.jsonl"
+
+
+def sizes_due():
+    """Measuring takes minutes, so a sweep does it only when the last record is old enough."""
+    try:
+        last = json.loads(sizes_file().read_text().splitlines()[-1])["at"]
+        return time.time() - datetime.fromisoformat(last).timestamp() >= SIZE_INTERVAL
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return True
 
 
 def record_sizes(cfg):
@@ -2031,8 +2056,12 @@ def scheduled_sweep():
                   "error": str(error), "entries": []}
         failed = True
     else:
+        # Status shows the cleanup result while the slower size measurement runs.
+        ensure_directory(REPORT.parent)
+        write_json(REPORT, dict(result, sweep_id=sweep_id))
         try:
-            record_sizes(cfg)
+            if sizes_due():
+                record_sizes(cfg)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             result["size_record_error"] = str(error)
     ensure_directory(REPORT.parent)
