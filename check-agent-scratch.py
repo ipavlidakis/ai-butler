@@ -345,6 +345,39 @@ with tempfile.TemporaryDirectory(dir=args.fixture_parent) as temp:
               for line in path.read_text().splitlines()]
     assert [e["event"] for e in events if e.get("path") == str(run_dir)] == ["delete_intent", "deleted"]
 
+    # A root or step that fails is reported, and the other steps still run.
+    derived.mkdir()
+    (checkout / "DerivedData").mkdir()
+    real_iterdir = Path.iterdir
+
+    def denied(path):
+        if path == derived:
+            raise PermissionError(1, "Operation not permitted", str(path))
+        return real_iterdir(path)
+    with patch.object(Path, "iterdir", denied):
+        rows = scratch.sweep(cfg, True, sweep_id="denied-fixture")["entries"]
+    row, = [r for r in rows if r.get("kind") == "derived-data"]
+    assert row["path"] == str(derived) and row["status"] == "keep" and "not permitted" in row["reason"], row
+    assert any(r.get("kind") == "build" for r in rows) and any(r.get("kind") == "checkout-build" for r in rows)
+    with patch.object(scratch, "sweep_builds", side_effect=PermissionError(1, "Operation not permitted")):
+        rows = scratch.sweep(cfg, True, sweep_id="denied-fixture")["entries"]
+    row, = [r for r in rows if r.get("kind") == "build"]
+    assert "cleanup step stopped" in row["reason"] and row["status"] == "keep", row
+    assert any(r.get("kind") == "checkout-build" for r in rows)
+    real_listdir = os.listdir
+
+    def denied_listing(path="."):
+        if Path(path) == Path(cfg["build_artifacts_root"]) / "workspaces":
+            raise PermissionError(1, "Operation not permitted", str(path))
+        return real_listdir(path)
+    with patch.object(os, "listdir", denied_listing):
+        rows = scratch.sweep(cfg, True, sweep_id="denied-fixture")["entries"]
+    for kind in ("build", "evidence"):
+        row, = [r for r in rows if r.get("kind") == kind]
+        assert "not permitted" in row["reason"], row
+    (checkout / "DerivedData").rmdir()
+    derived.rmdir()
+
     # Xcode DerivedData: folders are attributed to the T3 worktree they were built from.
     import plistlib
     expected_hash = "bpoaeuazmnwwodafvpsgzlsvxefp"  # Observed from Xcode 27.2 for this path.
@@ -531,6 +564,21 @@ with tempfile.TemporaryDirectory(dir=args.fixture_parent) as temp:
     future = datetime.now(timezone.utc).replace(year=2999)
     assert scratch.storage_report(cfg, future)["baseline_at"] is None
     assert scratch.parse_since("2h") < datetime.now(timezone.utc)
+    # One folder that is too slow to measure does not lose the other sizes.
+    def slow_du(command, **kwargs):
+        if command[0] == "/usr/bin/du" and command[-1] == cfg["build_artifacts_root"]:
+            raise subprocess.TimeoutExpired(command, 300)
+        return real_run(command, **kwargs)
+    with patch.object(subprocess, "run", slow_du):
+        try:
+            scratch.record_sizes(cfg)
+            raise AssertionError("the timeout was not reported")
+        except ValueError as error:
+            assert cfg["build_artifacts_root"] in str(error)
+    sizes = json.loads(scratch.sizes_file().read_text().splitlines()[-1])["paths"]
+    assert sizes[cfg["build_artifacts_root"]] is None and sizes[str(grown)] >= 4000, sizes
+    with patch.object(os, "listdir", side_effect=PermissionError(1, "Operation not permitted")):
+        assert scratch.measure_sizes(cfg)["paths"][str(grown)] is None  # Not a false drop to zero.
     conn.close()
     os.chdir(base.parent)
 print("PASS: opted-in allocation, settlement, shared checkout, queued run, detached and bound sessions, lock, open file, T3 unavailable, preview, and scoped removal")
@@ -539,4 +587,5 @@ print("PASS: project stray files: unsafe patterns, owner attribution, orphans, s
 print("PASS: evidence retention: age, settlement, open file, disabled, preview, audit; storage report history")
 print("PASS: Xcode DerivedData: info.plist and hash attribution, outside and mismatched folders, orphans, settlement, open file, audit")
 print("PASS: ignored generated workspaces, owners kept after worktree removal, in-worktree build output, orphaned holders")
+print("PASS: a denied root, a failed step and a slow size measurement each keep the rest of the sweep and its report")
 print("PASS: xcodebuild guard, Antigravity startup hook, and idempotent hook install for every provider")
