@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -472,6 +473,47 @@ with tempfile.TemporaryDirectory(dir=args.fixture_parent) as temp:
     (checkout / "DerivedData").rmdir()
     derived.rmdir()
 
+    # A mount below the folder keeps it. The mount table names it exactly or through the data volume.
+    volume = checkout / "Volume é (x)"
+    (volume / "inside").mkdir(parents=True)
+    def mounts(*points):
+        def mount_table(command, **kwargs):
+            if command[0] == "/sbin/mount":
+                text = "".join(f"/dev/disk9 on {point} (apfs, local)\n" for point in points)
+                return subprocess.CompletedProcess(command, 0, text.encode(), b"")
+            return real_run(command, **kwargs)
+        return patch.object(subprocess, "run", mount_table)
+    for point, expected in ((volume / "inside", True), (f"/System/Volumes/Data{volume}/inside", True),
+                            (str(volume / "inside").upper(), True), ("/", False), (volume, False),
+                            (f"{volume}-other/inside", False)):
+        with mounts(point):
+            assert scratch.mounted_under(volume) == expected, point
+    with mounts(volume / "inside"):
+        assert "another filesystem" in scratch.open_or_mounted(volume)
+    with mounts():
+        try:
+            scratch.mounted_under(volume)
+            raise AssertionError("an empty mount table was trusted")
+        except RuntimeError:
+            pass
+    shutil.rmtree(volume)
+
+    # Attribution reads each worktree's file list once, however many folders there are.
+    listings, names = {}, scratch.WORKTREES / "demo" / "names"
+    for file in ("App.xcodeproj/project.pbxproj", "Work.xcworkspace/contents.xcworkspacedata",
+                 "Kit/Package.swift", "Odd.xcodeproj/Package.swift", "Kit/project.pbxproj", "Gen/Out.xcodeproj/x"):
+        (names / file).parent.mkdir(parents=True, exist_ok=True)
+        (names / file).touch()
+    (names / ".gitignore").write_text("Gen/Out.xcodeproj\n")
+    subprocess.run(["git", "init", "-q", str(names)], check=True)
+    with patch.object(subprocess, "run", wraps=real_run) as listed:
+        for name, expected in (("App", {"App.xcodeproj"}), ("Work", {"Work.xcworkspace"}), ("Kit", {"Kit"}),
+                               ("Odd.xcodeproj", {"Odd.xcodeproj"}), ("Odd", set()), ("Out", {"Gen/Out.xcodeproj"}),
+                               ("Missing", set())):
+            assert scratch.candidate_workspaces(names, name, listings) == {names / path for path in expected}, name
+        assert listed.call_count == 2
+    shutil.rmtree(names)
+
     # Xcode DerivedData: folders are attributed to the T3 worktree they were built from.
     import plistlib
     expected_hash = "bpoaeuazmnwwodafvpsgzlsvxefp"  # Observed from Xcode 27.2 for this path.
@@ -537,7 +579,6 @@ with tempfile.TemporaryDirectory(dir=args.fixture_parent) as temp:
 
     # A gitignored generated workspace (Tuist, XcodeGen) still attributes a folder without info.plist,
     # and the recorded owner survives T3 removing the worktree.
-    import shutil
     generated = scratch.WORKTREES / "demo" / "generated"
     (generated / "Gen.xcworkspace").mkdir(parents=True)
     (generated / "Gen.xcworkspace" / "contents.xcworkspacedata").write_text("<Workspace/>\n")
@@ -647,7 +688,11 @@ with tempfile.TemporaryDirectory(dir=args.fixture_parent) as temp:
     (grown / "a.bin").write_bytes(b"\0" * 1024 * 1024)
     cfg["report_paths"] = [str(grown), str(base / "missing")]
     scratch.ensure_directory(scratch.REPORT.parent)
+    assert scratch.sizes_due()
     scratch.record_sizes(cfg)
+    assert not scratch.sizes_due()
+    with patch.object(scratch, "SIZE_INTERVAL", 0):
+        assert scratch.sizes_due()
     (grown / "b.bin").write_bytes(b"\0" * 4 * 1024 * 1024)
     result = scratch.storage_report(cfg, None)
     rows = {row["path"]: row for row in result["paths"]}
@@ -683,4 +728,5 @@ print("PASS: evidence retention: age, settlement, open file, disabled, preview, 
 print("PASS: Xcode DerivedData: info.plist and hash attribution, outside and mismatched folders, orphans, settlement, open file, audit")
 print("PASS: ignored generated workspaces, owners kept after worktree removal, in-worktree build output, orphaned holders")
 print("PASS: a denied root, a failed step and a slow size measurement each keep the rest of the sweep and its report")
+print("PASS: mount table check, one file listing per worktree, and size records at most every six hours")
 print("PASS: xcodebuild guard, Antigravity startup hook, and idempotent hook install for every provider")

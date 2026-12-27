@@ -236,8 +236,9 @@ need to keep, such as PR evidence, out of the run folder before the period ends.
 ## Storage report
 
 `ai-butler report` shows how much large locations have grown, and removes
-nothing. Each scheduled sweep records the size of the artifact root and these
-locations:
+nothing. A scheduled sweep records the size of the artifact root and these
+locations when the last record is at least six hours old. It does this after
+the cleanup, because it can take several minutes:
 
 - `~/Library/Developer/Xcode/DerivedData`
 - `~/Library/Developer/CoreSimulator`
