@@ -564,8 +564,8 @@ def add_hook(hooks, command, legacy, path, flat, entry):
 HOOK_FILES = (("codex", ".codex/hooks.json"), ("claude", ".claude/settings.json"), ("cursor", ".cursor/hooks.json"))
 
 
-def hook_updates(command_prefix=None):
-    command_prefix = command_prefix or SERVICE_COMMAND
+def hook_updates():
+    command_prefix = SERVICE_COMMAND
     changes = []
     for provider, relative in HOOK_FILES:
         path = HOME / relative
@@ -1824,13 +1824,8 @@ def routing_status(cfg):
     root = cfg.get("build_artifacts_root")
     paths = [HOME / relative for _, relative in HOOK_FILES if (HOME / relative).parent.is_dir()]
     paths.extend(antigravity_hook_files())
-    command = SERVICE_COMMAND
-    if PLIST.is_file():
-        service = plistlib.loads(PLIST.read_bytes())
-        args = service.get("ProgramArguments", [])
-        if service.get("Label") == LABEL and args[-1:] == ["_sweep"]:
-            command = args[:-1]
-    pending = {path for path, _ in hook_updates(command)}
+    # The same call as install --hooks. The service can start with another Python than the hooks.
+    pending = {path for path, _ in hook_updates()}
     session = "No matching run environment in this shell."
     run = Path(os.environ.get("AGENT_RUN_DIR", ""))
     if root and run.is_absolute() and run.parent.name == "runs" and within(run.resolve(), Path(root) / "workspaces"):
