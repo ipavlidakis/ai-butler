@@ -70,6 +70,8 @@ RETIRED_DERIVED = ".ai-butler-retired-"
 DERIVED_OWNERS = "derived-data-owners.json"
 # Build output that tools write inside a checkout when no output path is given.
 CHECKOUT_BUILD_NAMES = (".build", "DerivedData")
+# Folders the startup hook and README assign. Agents also put other folders next to them.
+BUILD_FOLDERS = ("xcode", "swiftpm", "native")
 # Results and packages that outlive the build cache they were written into. Some are directories.
 DELIVERABLES = (".xcresult", ".xcarchive", ".ipa", ".dmg", ".pkg", ".apk", ".aab")
 # T3 runs Antigravity with a private GEMINI_HOME per provider instance.
@@ -655,11 +657,6 @@ def check_build(workspace, path, expected, owner, grace):
     if read_local_json(workspace / "owner.json") != owner:
         return "build ownership changed"
     checkout = build_checkout(workspace, owner)
-    if checkout.exists() and not matches(checkout, owner["build_cleanup"]["checkout_identity"]):
-        return "worktree has been replaced"
-    for entry in path.iterdir():
-        if entry.name not in {"xcode", "swiftpm", "native"} or not review.directory(entry):
-            return "unrecognized output in the build directory"
     snapshot = review.load_t3(DB)
     if snapshot.has_unmapped_legacy_threads or not snapshot.threads.get(checkout):
         return "no complete T3 ownership for this worktree"
@@ -673,7 +670,17 @@ def check_build(workspace, path, expected, owner, grace):
         for alias in (protected / ".build", protected / "DerivedData"):
             if alias.is_symlink() and review.overlaps(workspace / "build", alias.resolve()):
                 return "another T3 checkout refers to this build directory"
-    return settled_threads(snapshot, checkout, grace)
+    reason = settled_threads(snapshot, checkout, grace)
+    if reason or not checkout.exists() or matches(checkout, owner["build_cleanup"]["checkout_identity"]):
+        return reason
+    # A newer worktree at the same path shares this build folder. T3 lists the threads of both under that
+    # path, so they are all settled here. One must have settled after the new worktree appeared: otherwise
+    # the threads can belong to the old one only, and something other than T3 can be using the new one.
+    created = checkout.stat().st_birthtime
+    if not any(datetime.fromisoformat(row["settledAt"].replace("Z", "+00:00")).timestamp() > created
+               for _, row in snapshot.threads[checkout]):
+        return "worktree was replaced and no T3 thread has settled since"
+    return None
 
 
 def restore_build(parked, build):
@@ -688,24 +695,33 @@ def restore_build(parked, build):
 
 
 def find_deliverables(folder, build):
-    """Relative paths of results and packages in `folder`, which is `build` or its parked copy.
+    """Relative paths of results, packages and loose files in `folder`, which is `build` or its parked copy.
 
-    Raises when a link in or named like one leads to build output that would not be retained with it.
+    Files directly in the build folder were put there by hand, so all of them count. A `.log` file also
+    counts directly in a standard folder, and anywhere in any other folder.
+    Raises when a link in or named like a result or package leads to build output that would not be retained.
     """
     def fail(exc):
         raise exc
     found, links = [], []
     for base, dirs, files in os.walk(folder, followlinks=False, onerror=fail):
-        for name in dirs + files:
+        parts = Path(base).relative_to(folder).parts
+        logs = len(parts) < 2 or parts[0] not in BUILD_FOLDERS
+        bundles = [name for name in dirs if name.lower().endswith(DELIVERABLES)]
+        loose = [name for name in files if name.lower().endswith(DELIVERABLES)
+                 or (not parts and name != ".DS_Store") or (logs and name.lower().endswith(".log"))]
+        for name in bundles + loose:
             path = Path(base) / name
-            relative = path.relative_to(folder)
-            inside = bool(found) and any(within(relative, item) for item in found)
-            named = name.lower().endswith(DELIVERABLES)
             if path.is_symlink():
-                if inside or named:
+                if name.lower().endswith(DELIVERABLES):
                     links.append(path)
-            elif named and not inside:
-                found.append(relative)
+                continue
+            found.append(path.relative_to(folder))
+            if name in bundles:
+                dirs.remove(name)  # Moves whole.
+                for inner, inner_dirs, inner_files in os.walk(path, followlinks=False, onerror=fail):
+                    links += [entry for entry in (Path(inner) / item for item in inner_dirs + inner_files)
+                              if entry.is_symlink()]
     for link in links:
         target = Path(os.path.realpath(link))
         for root in (folder, build):  # An absolute link still names the original path after parking.
@@ -715,6 +731,51 @@ def find_deliverables(folder, build):
                         and not any(within(relative, item) for item in found)):
                     raise ValueError(f"a test result or package links to other build output: {link}")
     return sorted(found)
+
+
+def unpublished_repository(build):
+    """Reason to keep a build whose own folders hold Git work that exists nowhere else, or None.
+
+    The standard folders hold only clones that Xcode and SwiftPM manage.
+    """
+    def fail(exc):
+        raise exc
+
+    def git(repo, *args, check=True):
+        return subprocess.run(["/usr/bin/git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+                               "-C", str(repo), *args], capture_output=True, check=check, timeout=60).stdout.strip()
+
+    for top in sorted(build.iterdir()):
+        if top.name in BUILD_FOLDERS or top.is_symlink() or not top.is_dir():
+            continue
+        for base, dirs, files in os.walk(top, followlinks=False, onerror=fail):
+            bare = "HEAD" in files and "objects" in dirs and "refs" in dirs
+            if ".git" not in dirs + files and not bare:
+                continue
+            repo = Path(base)
+            label = repo.relative_to(build)
+            common = Path(os.path.realpath(repo / os.fsdecode(git(repo, "rev-parse", "--git-common-dir"))))
+            if within(common, build):
+                if (common / "worktrees").is_dir() and any((common / "worktrees").iterdir()):
+                    return f"Git repository has linked worktrees: {label}"
+                mirror = b"+refs/*:refs/*" in git(repo, "config", "--get-all", "remote.origin.fetch",
+                                                  check=False).splitlines()
+                refs = [] if mirror else ["--all"]
+                published = ["--remotes", "--tags"]
+            else:  # A linked worktree: its branches and stashes stay in the main repository.
+                refs, published = [], ["--remotes", "--tags", "--branches"]
+            if not bare and git(repo, "rev-parse", "--verify", "--quiet", "HEAD", check=False):
+                refs.append("HEAD")
+            if refs and git(repo, "rev-list", "-1", *refs, "--not", *published):
+                return f"Git repository has unpublished commits: {label}"
+            if bare:
+                dirs.clear()
+                continue
+            if git(repo, "status", "--porcelain", "--untracked-files=normal"):
+                return f"Git repository has uncommitted changes: {label}"
+            if ".git" in dirs:
+                dirs.remove(".git")
+    return None
 
 
 def move_deliverables(parked, workspace, owner, items, moved, evidence, sweep_id):
@@ -810,6 +871,11 @@ def inspect_build(cfg, apply, sweep_id, workspace, build, entry):
                 reason = (stop_orphans(build, (build, Path(owner["checkout"])), apply, sweep_id,
                                        {"kind": "build", "path": str(build), "checkout": owner["checkout"]})
                           or open_or_mounted(build))
+        if reason:
+            entry["reason"] = reason
+            return
+        # Checked before parking: a clone can refer to another one by its absolute path.
+        reason = unpublished_repository(build)
         if reason:
             entry["reason"] = reason
             return

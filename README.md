@@ -95,15 +95,37 @@ or mark paths by hand. When the last T3 thread for the worktree settles and the
 grace period passes, the next sweep checks for active work and open files
 before retiring the build cache. A completed command alone is not enough.
 
-Test results and packages do not keep a build cache on disk. Before deleting
-it, AI Butler moves every `.xcresult`, `.xcarchive`, `.ipa`, `.dmg`, `.pkg`,
-`.apk` and `.aab` in it to a new `runs/retained-<id>/build/` folder in the same
+The whole `build` folder is a cache, whatever folders are in it. `xcode`,
+`swiftpm` and `native` are the usual ones; other folders, such as a Cargo
+target folder, are deleted with them. Don't keep the only copy of anything
+there.
+
+Test results, packages and logs do not keep a build cache on disk. Before
+deleting it, AI Butler moves these items out:
+
+- Every `.xcresult`, `.xcarchive`, `.ipa`, `.dmg`, `.pkg`, `.apk` and `.aab`.
+- Every file directly in the `build` folder.
+- Every `.log` file directly in `xcode`, `swiftpm` or `native`, or anywhere in
+  another folder.
+
+They go to a new `runs/retained-<id>/build/` folder in the same
 artifact workspace, under the same relative path. Bundles move whole. The
 folder's `owner.json` and the `retain_intent` and `retained` audit events
 record what moved and from where. AI Butler then repeats the settlement,
 ownership, mount and open-file checks. If a move or a check fails, it puts the
 files back and keeps the build cache. It also keeps the cache when a result or
 package links to build output that would be deleted.
+
+Two more cases keep the build cache:
+
+- **Git work.** A Git repository in a folder other than `xcode`, `swiftpm` and
+  `native` has uncommitted changes, commits that are not on a remote, or linked
+  worktrees.
+- **A replaced worktree.** The worktree path now holds a newer worktree than
+  the one the cache was registered for. The new one uses the same cache, so
+  every thread of both must be settled, and at least one must have settled
+  after the new worktree was created. Without that, something other than T3 can
+  be using the new worktree.
 
 **The moved files are deleted later.** They follow
 [run evidence retention](#run-evidence-retention), and the period starts at the
