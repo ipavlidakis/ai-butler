@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -249,11 +250,17 @@ with tempfile.TemporaryDirectory(dir=args.fixture_parent) as temp:
     (build / "native").mkdir()
     for name in ("a.dmg", "b.pkg", "c.apk", "d.aab", "E.IPA"):
         (build / "native" / name).write_text(name)
+    # Folders with any name are part of the cache. Loose files and logs move out.
+    (build / "cargo-core/deep").mkdir(parents=True)
+    (build / "cargo-core/deep/lib.o").write_text("object")
+    for name in ("lint.log", "notes.txt", "native/run.log", "cargo-core/deep/run.log", "xcode/app/tool.log"):
+        (build / name).write_text(name)
     cache = build / "xcode/app/cache.o"
     cache.write_bytes(b"\0" * 4096)
     old_day = time.time() - 30 * 86400
     os.utime(bundle / "Data/blob", (old_day, old_day))
-    expected_items = sorted(["xcode/app/Logs/Test/Run.xcresult", "xcode/app/App.xcarchive"]
+    expected_items = sorted(["xcode/app/Logs/Test/Run.xcresult", "xcode/app/App.xcarchive",
+                             "lint.log", "notes.txt", "native/run.log", "cargo-core/deep/run.log"]
                             + ["native/" + name for name in ("a.dmg", "b.pkg", "c.apk", "d.aab", "E.IPA")])
 
     def contents(root):
@@ -275,6 +282,51 @@ with tempfile.TemporaryDirectory(dir=args.fixture_parent) as temp:
             assert not list(workspace.glob(".retired-build-*"))
         assert sorted(builds(False, "eligible")["retained_items"]) == expected_items
         assert contents(build) == before and not retained_runs()
+
+        # Git work that exists nowhere else keeps the build. A clean, pushed clone does not.
+        def git(*command):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                            "-c", "commit.gpgsign=false", *map(str, command)], check=True, capture_output=True)
+        remote, clone = base / "remote.git", build / "cargo-core/clone"
+        git("init", "-q", "--bare", remote)
+        git("clone", "-q", remote, clone)
+        (clone / "source").write_text("work")
+        builds(True, "keep", "uncommitted changes")
+        git("-C", clone, "add", ".")
+        git("-C", clone, "commit", "-qm", "work")
+        builds(True, "keep", "unpublished commits")
+        git("-C", clone, "push", "-q", "origin", "HEAD")
+        builds(False, "eligible")
+        git("-C", clone, "worktree", "add", "-q", "--detach", base / "linked")
+        builds(True, "keep", "linked worktrees")
+        git("-C", clone, "worktree", "remove", base / "linked")
+        git("clone", "-q", "--mirror", remote, build / "cargo-core/mirror")
+        builds(False, "eligible")
+        shutil.rmtree(clone)
+        shutil.rmtree(build / "cargo-core/mirror")
+        git("clone", "-q", remote, base / "outside-main")
+        git("-C", base / "outside-main", "worktree", "add", "-q", "-b", "side", clone)
+        builds(False, "eligible")  # A linked worktree whose branch lives outside the build.
+        git("-C", clone, "checkout", "-q", "--detach")
+        git("-C", clone, "commit", "-q", "--allow-empty", "-m", "detached work")
+        builds(True, "keep", "unpublished commits")
+        git("-C", base / "outside-main", "worktree", "remove", "--force", clone)
+        assert contents(build) == before
+
+        # A newer worktree at the same path uses the same build. Threads of the old one prove nothing about it.
+        record = scratch.read_local_json(workspace / "owner.json")
+        original = json.loads(json.dumps(record))
+        record["build_cleanup"]["checkout_identity"][1] += 1
+        scratch.write_json(workspace / "owner.json", record)
+        kept("no T3 thread has settled since")
+        register_thread("replacement", None)
+        kept("not settled")
+        grace, cfg["settlement_grace_seconds"] = cfg["settlement_grace_seconds"], 0
+        register_thread("replacement", datetime.now(timezone.utc).isoformat())
+        builds(False, "eligible")
+        cfg["settlement_grace_seconds"] = grace
+        register_thread("replacement", settled_at)
+        scratch.write_json(workspace / "owner.json", original)
         real_rename, moves = os.rename, []
 
         def second_move_fails(source, target):
@@ -537,7 +589,6 @@ with tempfile.TemporaryDirectory(dir=args.fixture_parent) as temp:
 
     # A gitignored generated workspace (Tuist, XcodeGen) still attributes a folder without info.plist,
     # and the recorded owner survives T3 removing the worktree.
-    import shutil
     generated = scratch.WORKTREES / "demo" / "generated"
     (generated / "Gen.xcworkspace").mkdir(parents=True)
     (generated / "Gen.xcworkspace" / "contents.xcworkspacedata").write_text("<Workspace/>\n")
@@ -678,6 +729,7 @@ with tempfile.TemporaryDirectory(dir=args.fixture_parent) as temp:
 print("PASS: opted-in allocation, settlement, shared checkout, queued run, detached and bound sessions, lock, open file, T3 unavailable, preview, and scoped removal")
 print("PASS: hook-allocated build cache, shared owners, evidence, aliases, audit and resumed threads")
 print("PASS: results and packages leave a settled build before deletion: failed move, audit failure, resumed thread, links, retention")
+print("PASS: extra build folders, logs, unpublished Git work, and a replaced worktree")
 print("PASS: project stray files: unsafe patterns, owner attribution, orphans, settlement, grace, open file, audit")
 print("PASS: evidence retention: age, settlement, open file, disabled, preview, audit; storage report history")
 print("PASS: Xcode DerivedData: info.plist and hash attribution, outside and mismatched folders, orphans, settlement, open file, audit")
