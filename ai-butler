@@ -1512,7 +1512,7 @@ def measure_sizes(cfg):
         try:
             if os.path.isdir(path):
                 os.listdir(path)  # du prints a size near zero for a folder that macOS denies.
-            result = subprocess.run(["/usr/bin/du", "-sk", path], capture_output=True, text=True, timeout=300)
+            result = subprocess.run(["/usr/bin/du", "-sk", path], capture_output=True, text=True, timeout=900)
         except subprocess.TimeoutExpired:
             sizes[path] = None
             timed_out.append(path)
