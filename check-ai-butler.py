@@ -100,9 +100,22 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as temporary:
         cli("remove", butler.ROOT / "tmp")
         assert json.loads(cli("list", "--json"))["pools"] == []
         assert json.loads(cli("preview"))["entries"] == []
+        # Without the Command Line Tools the service starts through /usr/bin/python3. Once they are
+        # present, install replaces that definition, and an unknown one is still refused.
+        butler.SERVICE_PYTHON = base / "Python"
         cli("install")
+        assert live["ProgramArguments"] == [*butler.SERVICE_COMMAND, "_sweep"]
+        butler.SERVICE_PYTHON.touch()
         cli("install")
-        assert live["StartInterval"] == 480 and changes == ["bootstrap"]
+        direct = [str(butler.SERVICE_PYTHON), butler.SERVICE_COMMAND[-1], "_sweep"]
+        assert live["ProgramArguments"] == direct and changes == ["bootstrap", "bootout", "bootstrap"]
+        assert plistlib.loads(butler.PLIST.read_bytes()) == live
+        butler.write_file(butler.PLIST, plistlib.dumps(dict(live, ProgramArguments=["/bin/other", "_sweep"])))
+        cli("install", code=1)
+        butler.write_file(butler.PLIST, plistlib.dumps(live))
+        changes.clear()
+        cli("install")
+        assert live["StartInterval"] == 480 and not changes
         assert json.loads(cli("status"))["loaded"] is True
         cli("setInterval", 0)
         assert live["StartInterval"] == 3600
